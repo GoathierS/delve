@@ -90,6 +90,12 @@ pub struct Profile {
     /// Loudness of the sounds, from 0 (silent) to 1.
     #[serde(default = "default_volume")]
     pub volume: f32,
+    /// Tips for new players show up during runs.
+    #[serde(default = "yes")]
+    pub tips: bool,
+    /// Ids of the tips already shown.
+    #[serde(default)]
+    pub seen_tips: Vec<String>,
 }
 
 fn one() -> f32 {
@@ -132,6 +138,8 @@ impl Default for Profile {
             screen_shake: true,
             vsync: true,
             volume: default_volume(),
+            tips: true,
+            seen_tips: vec![],
         }
     }
 }

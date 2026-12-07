@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::challenge::Week;
 use crate::gear::{self, Gear};
 use crate::map::{Map, Pos, Tile};
 use crate::rng::Rng;
@@ -382,8 +383,12 @@ fn full_torch() -> i32 {
 
 #[derive(Serialize, Deserialize)]
 pub struct Game {
+    /// The luck of fights; floors draw theirs from the seed, see [`floor_rng`].
     rng: Rng,
     pub seed: u64,
+    /// The week whose challenge this run takes up, if any.
+    #[serde(default)]
+    pub challenge: Option<Week>,
     pub map: Map,
     pub depth: i32,
     pub player: Pos,
@@ -431,6 +436,7 @@ impl Game {
         let mut game = Game {
             rng: Rng::new(seed),
             seed,
+            challenge: None,
             map: Map::generate(&mut Rng::new(seed)),
             depth: 0,
             player: Pos::new(0, 0),
@@ -457,7 +463,18 @@ impl Game {
         game.enter_next_floor();
         game.say("You enter the dungeon. Find the Amulet on floor 10.", Tone::Normal);
         game.say("Mind your torch: oil keeps it burning.", Tone::Normal);
-        game.say("Die down there and your gold is lost; ways out wait on floors 3, 6 and 9.", Tone::Normal);
+        game.say("Die and your gold is lost. Ways out: floors 3, 6, 9.", Tone::Normal);
+        game
+    }
+
+    /// A run of the weekly challenge: the same dungeon and the same bare hero for everyone.
+    pub fn challenge(week: Week) -> Self {
+        let mut game = Self::new(week.seed());
+        game.challenge = Some(week);
+        game.log.clear();
+        game.say(format!("{week}: everyone delves in this dungeon."), Tone::Good);
+        game.say("No gear from the armory, and gold is for the score alone.", Tone::Normal);
+        game.say("Die and gold will not count. Ways out: floors 3, 6, 9.", Tone::Normal);
         game
     }
 
@@ -505,6 +522,7 @@ impl Game {
 
     fn enter_next_floor(&mut self) {
         self.depth += 1;
+        let fights = std::mem::replace(&mut self.rng, floor_rng(self.seed, self.depth));
         self.map = Map::generate(&mut self.rng);
         self.monsters.clear();
         self.items.clear();
@@ -546,6 +564,7 @@ impl Game {
                 }
             }
         }
+        self.rng = fights;
         self.refresh_sight();
     }
 
@@ -865,7 +884,9 @@ impl Game {
     }
 
     pub fn score(&self) -> i32 {
-        self.depth * 100 + self.gold + self.kills * 10 + if self.state == State::Won { 1000 } else { 0 }
+        // In a challenge, only gold brought out counts: leaving in time must pay.
+        let gold = if self.challenge.is_some() && self.state == State::Dead { 0 } else { self.gold };
+        self.depth * 100 + gold + self.kills * 10 + if self.state == State::Won { 1000 } else { 0 }
     }
 
     fn end_turn(&mut self) {
@@ -1037,6 +1058,12 @@ impl Game {
     }
 }
 
+/// What a floor is made from: the seed and its depth alone, so that a seed gives the same
+/// ten floors however the hero fights.
+fn floor_rng(seed: u64, depth: i32) -> Rng {
+    Rng::new(Rng::new(seed ^ ((depth as u64) << 32)).next_u64())
+}
+
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
@@ -1080,6 +1107,35 @@ mod tests {
             a.monsters.iter().map(|m| m.pos).collect::<Vec<_>>(),
             b.monsters.iter().map(|m| m.pos).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn floors_do_not_depend_on_how_the_hero_fights() {
+        let week = Week::at(1_796_601_600);
+        let (mut a, mut b) = (Game::challenge(week), Game::challenge(week));
+        while a.depth < LAST_DEPTH {
+            for _ in 0..a.depth {
+                b.damage(5, 1);
+            }
+            for g in [&mut a, &mut b] {
+                g.player = g.map.rooms.last().unwrap().center();
+                g.act(Action::Descend);
+            }
+            assert_eq!(a.player, b.player);
+            let monsters = |g: &Game| g.monsters.iter().map(|m| (m.kind.name, m.pos)).collect::<Vec<_>>();
+            let items = |g: &Game| g.items.iter().map(|i| (i.kind, i.pos)).collect::<Vec<_>>();
+            assert_eq!(monsters(&a), monsters(&b));
+            assert_eq!(items(&a), items(&b));
+        }
+    }
+
+    #[test]
+    fn a_dead_challenger_scores_no_gold() {
+        let mut g = Game::challenge(Week::at(0));
+        g.gold = 50;
+        assert_eq!(g.score(), 150);
+        g.state = State::Dead;
+        assert_eq!(g.score(), 100);
     }
 
     #[test]
@@ -1202,6 +1258,7 @@ mod tests {
         let room = g.map.rooms[0];
         // Hero two cells from the left wall, monster between them.
         g.player = Pos::new(room.x + 1, room.y + room.h / 2);
+        g.map.set(Pos::new(room.x - 1, g.player.y), Tile::Wall);
         let id = neighbor(&mut g, "orc", (-1, 0), 50, 50);
         g.act(Action::Wait);
         assert!(g.threatened(g.player));

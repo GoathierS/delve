@@ -14,15 +14,17 @@ mod ui;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use delve_core::challenge::Week;
 use delve_core::game::{Ability, Action, Game, State, Tone};
 use delve_core::gear::Profile;
 use delve_core::map::Pos;
-use delve_core::save::{Score, Storage};
+use delve_core::save::{LoadError, Score, Storage};
+use delve_core::tips::{self, Tip};
 use macroquad::miniquad::conf::{Icon, LinuxBackend, Platform};
 use macroquad::prelude::*;
 
 use fx::{Fx, tile_center};
-use menu::{Command, Menu, Page, Setting};
+use menu::{Command, Menu, Page, Records, Setting};
 use render::{Ending, View};
 
 /// Held keys repeat after this delay, then at this interval.
@@ -33,6 +35,9 @@ const REPEAT_EVERY: f64 = 0.075;
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_micros(1_000_000 / 144);
 /// Pause between steps when walking to a clicked cell.
 const TRAVEL_STEP: f32 = 0.07;
+/// A tip stays for at least this many seconds and this many turns.
+const TIP_TIME: f64 = 7.0;
+const TIP_TURNS: u32 = 3;
 
 fn window_conf() -> Conf {
     // `DELVE_WINDOW=1260x1000` picks another window size, for pictures of the game.
@@ -138,6 +143,8 @@ struct Run {
     held: HashMap<KeyCode, (f64, f64)>,
     /// The ability waiting for a direction, if any.
     aim: Option<Ability>,
+    /// The tip on screen, and the time and turn it appeared.
+    tip: Option<(Tip, f64, u32)>,
 }
 
 /// The key of each ability, in [`Ability::ALL`] order.
@@ -163,6 +170,7 @@ impl Run {
             travel_timer: 0.0,
             held: HashMap::new(),
             aim: None,
+            tip: None,
         }
     }
 
@@ -358,11 +366,37 @@ impl Run {
         self.camera += (target - self.camera) * (dt * 8.0).min(1.0);
     }
 
-    fn draw(&self, sheet: &Texture2D) {
+    /// Puts the tip that matters now on screen, if any; returns it when it is a new one.
+    fn update_tip(&mut self, profile: &Profile) -> Option<Tip> {
+        if !profile.tips || self.game.state != State::Playing {
+            self.tip = None;
+            return None;
+        }
+        let now = get_time();
+        if let Some((_, since, turn)) = self.tip
+            && now - since > TIP_TIME
+            && self.game.turn >= turn + TIP_TURNS
+        {
+            self.tip = None;
+        }
+        let next = Tip::next(&self.game, &profile.seen_tips)?;
+        if self.tip.is_some() && !next.urgent() {
+            return None;
+        }
+        self.tip = Some((next, now, self.game.turn));
+        Some(next)
+    }
+
+    fn draw(&self, sheet: &Texture2D, tips: bool) {
         let view = self.view();
         let hover = Some(view.to_cell(ui::mouse()));
-        let ending = self.ending.as_ref().map(|(scores, rank, purse)| Ending { scores, rank: *rank, purse: *purse });
+        let advice = if tips { tips::advice(&self.game) } else { None };
+        let ending =
+            self.ending.as_ref().map(|(scores, rank, purse)| Ending { scores, rank: *rank, purse: *purse, advice });
         render::draw(&self.game, &self.fx, &view, sheet, hover, self.aim, ending);
+        if let Some((tip, ..)) = self.tip {
+            render::draw_tip(tip.lines());
+        }
     }
 }
 
@@ -417,10 +451,7 @@ struct Delve {
     sheet: Texture2D,
     menu: Menu,
     run: Option<Run>,
-    /// The high scores and whether a run is saved, read once between runs rather than
-    /// from the disk on every frame of the menus.
-    scores: Vec<Score>,
-    has_save: bool,
+    records: Records,
 }
 
 impl Delve {
@@ -429,15 +460,14 @@ impl Delve {
         ui::set_user_scale(profile.ui_scale);
         ui::set_shake(profile.screen_shake);
         sfx::set_volume(profile.volume);
-        let (scores, has_save) = (storage.scores(), storage.has_save());
-        Delve { storage, profile, sheet, menu: Menu::new(), run: None, scores, has_save }
+        let records = Records::read(&storage);
+        Delve { storage, profile, sheet, menu: Menu::new(), run: None, records }
     }
 
     /// Rereads what a run may have changed on the disk.
     fn refresh(&mut self) {
         self.profile = self.storage.profile();
-        self.scores = self.storage.scores();
-        self.has_save = self.storage.has_save();
+        self.records = Records::read(&self.storage);
     }
 
     fn set(&mut self, setting: Setting) {
@@ -452,6 +482,12 @@ impl Delve {
                 ui::set_shake(self.profile.screen_shake);
             }
             Setting::VSync => self.profile.vsync = !self.profile.vsync,
+            Setting::Tips => {
+                self.profile.tips = !self.profile.tips;
+                if self.profile.tips {
+                    self.profile.seen_tips.clear();
+                }
+            }
             Setting::Volume(step) => {
                 // Past either end, wraps around, so Enter alone can reach every level.
                 let v = sfx::volume() + step;
@@ -467,9 +503,17 @@ impl Delve {
                 sfx::play(sfx::Sfx::Coin);
             }
         }
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
         if let Err(e) = self.storage.save_profile(&self.profile) {
             eprintln!("delve: could not save the settings: {e}");
         }
+    }
+
+    fn new_challenge(&mut self) {
+        self.run = Some(Run::new(Game::challenge(Week::current())));
     }
 
     fn new_run(&mut self) {
@@ -477,15 +521,16 @@ impl Delve {
         self.run = Some(Run::new(game));
     }
 
-    fn resume(&mut self) {
-        match self.storage.load() {
+    fn resume(&mut self, saved: Result<Option<Game>, LoadError>) {
+        match saved {
             Ok(Some(mut game)) => {
                 game.say("Welcome back.", Tone::Normal);
                 self.run = Some(Run::new(game));
             }
-            Ok(None) => self.new_run(),
+            Ok(None) => self.menu.notify("There is no saved run.", ui::BAD),
             Err(e) => self.menu.notify(e.to_string(), ui::BAD),
         }
+        self.records = Records::read(&self.storage);
     }
 
     /// Keys that work on every screen: `+` and `-` resize the interface, F3 shows the
@@ -516,9 +561,22 @@ impl Delve {
         self.global_keys(&typed);
 
         if let Some(run) = &mut self.run {
+            let was_over = run.ending.is_some();
             let leave = run.handle_input(&typed, &self.storage);
             run.update();
-            run.draw(&self.sheet);
+            let new_tip = run.update_tip(&self.profile);
+            run.draw(&self.sheet, self.profile.tips);
+            let just_over = run.ending.is_some() && !was_over;
+            let challenge = run.game.challenge.is_some();
+            if let Some(tip) = new_tip {
+                self.profile.seen_tips.push(tip.id().to_string());
+                self.save_settings();
+            }
+            // The end of a run fills the purse on the disk: without rereading it, changing
+            // a setting on that screen would write the old purse back.
+            if just_over {
+                self.refresh();
+            }
             match leave {
                 Leave::Stay => {}
                 Leave::Menu => {
@@ -527,13 +585,13 @@ impl Delve {
                 }
                 Leave::NewRun => {
                     self.refresh();
-                    self.new_run();
+                    if challenge { self.new_challenge() } else { self.new_run() }
                 }
             }
             return true;
         }
 
-        let command = self.menu.frame(&self.sheet, &self.profile, &self.scores, self.has_save);
+        let command = self.menu.frame(&self.sheet, &self.profile, &self.records);
         match command {
             // The volume plays its own sound, at the new level.
             Some(Command::Set(Setting::Volume(_)) | Command::Buy(_)) => {}
@@ -543,10 +601,9 @@ impl Delve {
         }
         match command {
             None => {}
-            Some(Command::Continue) => {
-                self.resume();
-                self.has_save = false;
-            }
+            Some(Command::Continue) => self.resume(self.storage.load()),
+            Some(Command::ContinueChallenge) => self.resume(self.storage.load_challenge()),
+            Some(Command::NewChallenge) => self.new_challenge(),
             Some(Command::Set(setting)) => self.set(setting),
             Some(Command::NewRun) => self.new_run(),
             Some(Command::Quit) => return false,
@@ -586,7 +643,7 @@ async fn main() {
     // `DELVE_SCREENSHOT=out.png delve` renders a few frames of a fixed scene, saves one
     // and quits, away from the real save; used for the README. `DELVE_SCENE` picks the
     // scene: `fight` (the default), `aim`, `exit`, `escaped`, `dark`, `death`, `menu`,
-    // `armory` or `cover`.
+    // `armory`, `options`, `cover`, `challenge`, `challenge-death` or `tip`.
     let screenshot = std::env::var_os("DELVE_SCREENSHOT");
     if let Some(path) = screenshot {
         let dir = std::env::temp_dir().join("delve-screenshot");
@@ -697,9 +754,44 @@ fn stage(delve: &mut Delve, scene: &str) {
         profile.buy(delve_core::gear::by_name(name).unwrap()).ok();
         profile.purse += 100;
     }
+    // Tips only show in their own scenes, not to hide the others.
+    profile.tips = matches!(scene, "tip" | "options" | "challenge-death");
     delve.profile = profile;
     match scene {
         "menu" => {}
+        "challenge" | "challenge-death" => {
+            // A few runs already played this week, and one the week before.
+            let week = Week::current();
+            let past = [(week.previous(), 5, 12), (week, 3, 6), (week, 6, 17), (week, 4, 9)];
+            for (week, depth, kills) in past {
+                let mut game = Game::challenge(week);
+                (game.depth, game.kills, game.level) = (depth, kills, depth);
+                (game.state, game.killed_by) = (State::Dead, Some("orc".into()));
+                if depth == 6 {
+                    (game.state, game.killed_by, game.gold) = (State::Escaped, None, 260);
+                }
+                delve.storage.finish(&game).expect("a score");
+            }
+            delve.storage.save(&Game::challenge(week)).expect("a save");
+            delve.refresh();
+            delve.profile.tips = true;
+            delve.menu.page = Page::Challenge;
+            if scene == "challenge-death" {
+                let mut run = Run::new(Game::challenge(week));
+                (run.game.stats.hp, run.game.gold, run.game.potions) = (1, 40, 0);
+                let me = run.game.player;
+                add_monster(&mut run, "troll", Pos::new(me.x + 1, me.y), 99);
+                for _ in 0..3 {
+                    run.act(Action::Wait, &delve.storage);
+                }
+                delve.run = Some(run);
+            }
+        }
+        "tip" => {
+            let mut run = Run::new(Game::new(7));
+            stage_fight(&mut run, &delve.storage);
+            delve.run = Some(run);
+        }
         "armory" => {
             delve.menu.page = Page::Armory;
         }

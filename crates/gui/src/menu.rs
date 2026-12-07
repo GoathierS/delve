@@ -1,9 +1,10 @@
 //! The screens between runs: the title, the armory and the best runs. Each one reads the
 //! input and draws itself in the same pass.
 
+use delve_core::challenge::{self, Week};
 use delve_core::game::{Game, START_POTIONS, START_STATS};
 use delve_core::gear::{self, BuyError, Gear, Profile, Slot};
-use delve_core::save::Score;
+use delve_core::save::{ChallengeRecord, Score, Storage};
 use macroquad::prelude::*;
 
 use crate::render::{self, View};
@@ -13,6 +14,7 @@ use crate::ui::{self, BAD, DIM, Face, GOLDEN, GOOD, TEXT, sprite};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Title,
+    Challenge,
     Armory,
     Scores,
     Options,
@@ -30,12 +32,36 @@ pub enum Setting {
     VSync,
     /// Sound loudness, by this much.
     Volume(f32),
+    Tips,
+}
+
+/// What the menus show of past and saved runs, read once between runs rather than from
+/// the disk on every frame.
+pub struct Records {
+    pub scores: Vec<Score>,
+    pub challenges: Vec<ChallengeRecord>,
+    pub has_save: bool,
+    pub has_challenge_save: bool,
+}
+
+impl Records {
+    pub fn read(storage: &Storage) -> Self {
+        Records {
+            scores: storage.scores(),
+            challenges: storage.challenges(),
+            has_save: storage.has_save(),
+            has_challenge_save: storage.has_challenge_save(),
+        }
+    }
 }
 
 /// What the player asked for on a menu.
 pub enum Command {
     Continue,
     NewRun,
+    /// Start a run of this week's challenge.
+    NewChallenge,
+    ContinueChallenge,
     Quit,
     Go(Page),
     /// Buy this piece in the armory.
@@ -47,6 +73,7 @@ pub enum Command {
 enum Entry {
     Continue,
     NewRun,
+    Challenge,
     Armory,
     Scores,
     Options,
@@ -58,6 +85,7 @@ impl Entry {
         match self {
             Entry::Continue => "Continue",
             Entry::NewRun => "New run",
+            Entry::Challenge => "Weekly challenge",
             Entry::Armory => "Armory",
             Entry::Scores => "Best runs",
             Entry::Options => "Options",
@@ -106,6 +134,8 @@ pub struct Menu {
     armory: (usize, usize),
     /// Row chosen on the options page.
     option: usize,
+    /// Row chosen on the challenge page.
+    challenge: usize,
     /// A line shown for a moment, e.g. after a purchase, and when it appeared.
     notice: Option<(String, Color, f64)>,
     /// The last mouse position, to tell hovering from a still pointer.
@@ -121,6 +151,7 @@ impl Menu {
             selected: 0,
             armory: (0, 0),
             option: 0,
+            challenge: 0,
             notice: None,
             last_mouse: Vec2::ZERO,
         }
@@ -131,7 +162,7 @@ impl Menu {
     }
 
     /// Reads this frame's input and draws the current page.
-    pub fn frame(&mut self, sheet: &Texture2D, profile: &Profile, scores: &[Score], has_save: bool) -> Option<Command> {
+    pub fn frame(&mut self, sheet: &Texture2D, profile: &Profile, records: &Records) -> Option<Command> {
         self.clock += get_frame_time();
         clear_background(ui::BACKGROUND);
         set_camera(&ui::ui_camera());
@@ -140,9 +171,10 @@ impl Menu {
         let moved = ui::mouse().distance(self.last_mouse) > 0.5;
         self.last_mouse = ui::mouse();
         let command = match self.page {
-            Page::Title => self.title(sheet, profile, has_save, &nav, moved),
+            Page::Title => self.title(sheet, profile, records.has_save, &nav, moved),
+            Page::Challenge => self.challenge(records, &nav, moved),
             Page::Armory => self.armory(sheet, profile, &nav, moved),
-            Page::Scores => self.scores(scores, &nav),
+            Page::Scores => self.scores(&records.scores, &nav),
             Page::Options => self.options(profile, &nav, moved),
             Page::Cover => {
                 self.cover(sheet);
@@ -195,11 +227,16 @@ impl Menu {
         nav: &Nav,
         moved: bool,
     ) -> Option<Command> {
-        let entries: Vec<Entry> =
-            [Entry::Continue, Entry::NewRun, Entry::Armory, Entry::Scores, Entry::Options, Entry::Quit]
-                .into_iter()
-                .filter(|&e| e != Entry::Continue || has_save)
-                .collect();
+        let all = [
+            Entry::Continue,
+            Entry::NewRun,
+            Entry::Challenge,
+            Entry::Armory,
+            Entry::Scores,
+            Entry::Options,
+            Entry::Quit,
+        ];
+        let entries: Vec<Entry> = all.into_iter().filter(|&e| e != Entry::Continue || has_save).collect();
         let n = entries.len();
         self.selected = self.selected.min(n - 1);
         if nav.up {
@@ -222,7 +259,7 @@ impl Menu {
         let demon = delve_core::game::BESTIARY.iter().find(|k| k.name == "demon").expect("a demon");
         sprite(sheet, sprites::monster(demon), vec2(cx + tw / 2.0 + 38.0, title_y - 104.0 + bob(1.7)), 112.0, WHITE);
 
-        let (bw, bh, gap) = (380.0, 58.0, 14.0);
+        let (bw, bh, gap) = (380.0, 52.0, 11.0);
         let top = title_y + 100.0;
         let mut clicked = None;
         for (i, entry) in entries.iter().enumerate() {
@@ -237,9 +274,9 @@ impl Menu {
             let selected = self.selected == i;
             ui::card(r, selected);
             let color = if selected { GOLDEN } else { TEXT };
-            ui::centered(entry.label(), cx, r.y + 38.0, 26.0, Face::Bold, color);
+            ui::centered(entry.label(), cx, r.y + 35.0, 26.0, Face::Bold, color);
             if selected {
-                ui::text_in("›", r.x + 22.0, r.y + 40.0, 32.0, Face::Bold, GOLDEN);
+                ui::text_in("›", r.x + 22.0, r.y + 37.0, 32.0, Face::Bold, GOLDEN);
             }
         }
 
@@ -255,6 +292,7 @@ impl Menu {
         Some(match entries[chosen?] {
             Entry::Continue => Command::Continue,
             Entry::NewRun => Command::NewRun,
+            Entry::Challenge => Command::Go(Page::Challenge),
             Entry::Armory => Command::Go(Page::Armory),
             Entry::Scores => Command::Go(Page::Scores),
             Entry::Options => Command::Go(Page::Options),
@@ -392,6 +430,7 @@ impl Menu {
             ("Show FPS", on(profile.show_fps), "F3 anywhere"),
             ("Screen shake", on(profile.screen_shake), "when the hero is hit"),
             ("VSync", on(profile.vsync), "applies at the next start"),
+            ("Tips", on(profile.tips), "for new players; turn them on again to see them anew"),
             ("Back", String::new(), ""),
         ];
         let n = rows.len();
@@ -436,8 +475,91 @@ impl Menu {
             2 => Command::Set(Setting::Fps),
             3 => Command::Set(Setting::Shake),
             4 => Command::Set(Setting::VSync),
+            5 => Command::Set(Setting::Tips),
             _ => Command::Go(Page::Title),
         })
+    }
+
+    fn challenge(&mut self, records: &Records, nav: &Nav, moved: bool) -> Option<Command> {
+        let week = Week::current();
+        let of = |w: Week| records.challenges.iter().find(|r| r.week == w);
+        let (attempts, scores) = of(week).map_or((0, &[][..]), |r| (r.attempts, &r.scores[..]));
+
+        let mut rows = vec![];
+        if records.has_challenge_save {
+            rows.push(("Continue", Command::ContinueChallenge));
+        }
+        rows.push((if attempts == 0 { "Delve" } else { "Try again" }, Command::NewChallenge));
+        rows.push(("Back", Command::Go(Page::Title)));
+        let n = rows.len();
+        self.challenge = self.challenge.min(n - 1);
+        if nav.up || nav.left {
+            self.challenge = (self.challenge + n - 1) % n;
+        }
+        if nav.down || nav.right {
+            self.challenge = (self.challenge + 1) % n;
+        }
+
+        let size = ui::size();
+        let cx = size.x / 2.0;
+        let shown = scores.len().min(5);
+        let (w, h) = (760.0, 366.0 + shown.max(1) as f32 * 34.0);
+        let (x, y) = ((size.x - w) / 2.0, ((size.y - h) / 2.0).max(16.0));
+        ui::panel(Rect::new(x, y, w, h));
+        ui::centered("Weekly challenge", cx, y + 70.0, 52.0, Face::Title, GOLDEN);
+        let when = format!("{week} · ends in {}", week.time_left(challenge::now()));
+        ui::centered(&when, cx, y + 110.0, 22.0, Face::Bold, TEXT);
+        let rules = [
+            "One dungeon a week, the same for everyone. Try as often as you like.",
+            "Every hero sets out bare, without gear from the armory.",
+            "Gold counts for the score only, and only if you come out alive.",
+        ];
+        for (i, line) in rules.iter().enumerate() {
+            ui::centered(line, cx, y + 148.0 + i as f32 * 26.0, 18.0, Face::Regular, DIM);
+        }
+        let top = y + 252.0;
+        if scores.is_empty() {
+            ui::centered("No run yet this week.", cx, top, 20.0, Face::Regular, DIM);
+        }
+        for (i, s) in scores.iter().take(shown).enumerate() {
+            let color = if i == 0 { GOLDEN } else { TEXT };
+            render::score_line(s, i, x + 90.0, top + i as f32 * 34.0, color);
+        }
+        let mut history = match attempts {
+            0 => String::new(),
+            1 => "1 run this week".to_string(),
+            n => format!("{n} runs this week"),
+        };
+        if let Some(best) = of(week.previous()).and_then(|r| r.scores.first()) {
+            if !history.is_empty() {
+                history.push_str(" · ");
+            }
+            history.push_str(&format!("last week's best: {}", best.score));
+        }
+        ui::centered(&history, cx, top + shown.max(1) as f32 * 34.0 + 4.0, 17.0, Face::Regular, DIM);
+
+        let (bw, bh, gap) = (210.0, 52.0, 16.0);
+        let left = cx - (n as f32 * (bw + gap) - gap) / 2.0;
+        let mut clicked = None;
+        for (i, (label, _)) in rows.iter().enumerate() {
+            let r = Rect::new(left + i as f32 * (bw + gap), y + h - bh - 28.0, bw, bh);
+            let hovered = r.contains(ui::mouse());
+            if hovered && moved {
+                self.challenge = i;
+            }
+            if hovered && is_mouse_button_pressed(MouseButton::Left) {
+                clicked = Some(i);
+            }
+            let selected = self.challenge == i;
+            ui::card(r, selected);
+            let color = if selected { GOLDEN } else { TEXT };
+            ui::centered(label, r.x + bw / 2.0, r.y + 34.0, 23.0, Face::Bold, color);
+        }
+        if nav.back {
+            return Some(Command::Go(Page::Title));
+        }
+        let chosen = clicked.or(nav.ok.then_some(self.challenge))?;
+        Some(rows.swap_remove(chosen).1)
     }
 
     fn scores(&mut self, scores: &[Score], nav: &Nav) -> Option<Command> {

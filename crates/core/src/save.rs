@@ -4,6 +4,9 @@
 //! The gold of a run that ends alive, by a way out or with the Amulet, goes into a purse
 //! kept with the bought equipment, in the [`Profile`]; death loses it.
 //!
+//! Runs of the weekly challenge have a save and scores of their own, and leave the purse
+//! alone: their dungeon can be learnt by heart, which would make gold too easy.
+//!
 //! Files live in `$XDG_DATA_HOME/delve` (usually `~/.local/share/delve`) on Linux,
 //! `%APPDATA%\delve` on Windows and `~/Library/Application Support/delve` on macOS.
 
@@ -13,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::challenge::Week;
 use crate::game::{Game, State};
 use crate::gear::Profile;
 
@@ -45,6 +49,16 @@ pub struct Score {
     /// What ended the run: the monster's name, or `None` for a victory or an escape.
     pub killed_by: Option<String>,
     pub seed: u64,
+}
+
+/// The runs of one week's challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeRecord {
+    pub week: Week,
+    /// Runs played to their end.
+    pub attempts: u32,
+    /// The best of them, best first.
+    pub scores: Vec<Score>,
 }
 
 #[derive(Debug)]
@@ -91,6 +105,19 @@ impl Storage {
         self.dir.join("save.ron")
     }
 
+    fn challenge_save_path(&self) -> PathBuf {
+        self.dir.join("challenge-save.ron")
+    }
+
+    /// Where `game` is saved.
+    fn path_of(&self, game: &Game) -> PathBuf {
+        if game.challenge.is_some() { self.challenge_save_path() } else { self.save_path() }
+    }
+
+    fn challenges_path(&self) -> PathBuf {
+        self.dir.join("challenges.ron")
+    }
+
     fn scores_path(&self) -> PathBuf {
         self.dir.join("scores.ron")
     }
@@ -113,24 +140,36 @@ impl Storage {
         self.save_path().exists()
     }
 
+    pub fn has_challenge_save(&self) -> bool {
+        self.challenge_save_path().exists()
+    }
+
     /// Writes the game, replacing any previous save. Only games still running are worth
     /// saving: call [`Storage::finish`] for the others.
     pub fn save(&self, game: &Game) -> io::Result<()> {
         let file = SaveFileRef { version: SAVE_VERSION, game };
         let text = ron::to_string(&file).map_err(io::Error::other)?;
-        write_atomically(&self.save_path(), text.as_bytes())
+        write_atomically(&self.path_of(game), text.as_bytes())
     }
 
     /// Takes the saved game out: it is deleted as it is loaded, so that dying after a
     /// reload cannot be undone by loading again.
     pub fn load(&self) -> Result<Option<Game>, LoadError> {
-        let path = self.save_path();
-        let text = match fs::read_to_string(&path) {
+        Self::take(&self.save_path())
+    }
+
+    /// Like [`Storage::load`], for the saved run of a challenge.
+    pub fn load_challenge(&self) -> Result<Option<Game>, LoadError> {
+        Self::take(&self.challenge_save_path())
+    }
+
+    fn take(path: &Path) -> Result<Option<Game>, LoadError> {
+        let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(LoadError::Io(e)),
         };
-        fs::remove_file(&path).map_err(LoadError::Io)?;
+        fs::remove_file(path).map_err(LoadError::Io)?;
         #[derive(Deserialize)]
         struct Version {
             version: u32,
@@ -148,14 +187,15 @@ impl Storage {
     }
 
     /// Ends a run that is over: removes its save, puts its gold in the purse if the hero
-    /// came out alive and enters it in the high scores. Returns the table and the rank of this run in it, if it made it.
+    /// came out alive and enters it in the high scores, or in those of its challenge.
+    /// Returns the table and the rank of this run in it, if it made it.
     pub fn finish(&self, game: &Game) -> io::Result<(Vec<Score>, Option<usize>)> {
         debug_assert!(game.state != State::Playing);
-        match fs::remove_file(self.save_path()) {
+        match fs::remove_file(self.path_of(game)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        if game.gold_is_safe() {
+        if game.gold_is_safe() && game.challenge.is_none() {
             let mut profile = self.profile();
             profile.purse += game.gold;
             self.save_profile(&profile)?;
@@ -169,20 +209,43 @@ impl Storage {
             killed_by: game.killed_by.clone(),
             seed: game.seed,
         };
+        if let Some(week) = game.challenge {
+            let mut records = self.challenges();
+            let i = records.iter().position(|r| r.week == week).unwrap_or_else(|| {
+                records.push(ChallengeRecord { week, attempts: 0, scores: vec![] });
+                records.len() - 1
+            });
+            records[i].attempts += 1;
+            let rank = enter(&mut records[i].scores, entry);
+            let scores = records[i].scores.clone();
+            let text = ron::ser::to_string_pretty(&records, Default::default()).map_err(io::Error::other)?;
+            write_atomically(&self.challenges_path(), text.as_bytes())?;
+            return Ok((scores, rank));
+        }
         let mut scores = self.scores();
-        // Ties go to the earlier run.
-        let rank = scores.iter().position(|s| s.score < entry.score).unwrap_or(scores.len());
-        scores.insert(rank, entry);
-        scores.truncate(MAX_SCORES);
+        let rank = enter(&mut scores, entry);
         let text = ron::ser::to_string_pretty(&scores, Default::default()).map_err(io::Error::other)?;
         write_atomically(&self.scores_path(), text.as_bytes())?;
-        Ok((scores, (rank < MAX_SCORES).then_some(rank)))
+        Ok((scores, rank))
+    }
+
+    /// The challenges taken up so far. A missing or damaged file reads as empty.
+    pub fn challenges(&self) -> Vec<ChallengeRecord> {
+        fs::read_to_string(self.challenges_path()).ok().and_then(|t| ron::from_str(&t).ok()).unwrap_or_default()
     }
 
     /// The best runs so far, best first. A missing or damaged file reads as empty.
     pub fn scores(&self) -> Vec<Score> {
         fs::read_to_string(self.scores_path()).ok().and_then(|t| ron::from_str(&t).ok()).unwrap_or_default()
     }
+}
+
+/// Enters a run in a table, and returns its rank if it made it. Ties go to the earlier run.
+fn enter(scores: &mut Vec<Score>, entry: Score) -> Option<usize> {
+    let rank = scores.iter().position(|s| s.score < entry.score).unwrap_or(scores.len());
+    scores.insert(rank, entry);
+    scores.truncate(MAX_SCORES);
+    (rank < MAX_SCORES).then_some(rank)
 }
 
 /// Writes next to `path` then renames over it, so a crash never leaves half a file.
@@ -275,6 +338,36 @@ mod tests {
         let (scores, _) = s.finish(&game).unwrap();
         assert!(scores.iter().any(|s| s.escaped));
         assert_eq!(s.profile().purse, 500, "the gold of an escape goes to the purse");
+    }
+
+    #[test]
+    fn challenges_keep_to_themselves() {
+        let s = storage("challenge");
+        let week = Week::at(1_796_601_600);
+        s.save(&Game::new(1)).unwrap();
+        let mut game = Game::challenge(week);
+        s.save(&game).unwrap();
+        assert!(s.has_save() && s.has_challenge_save());
+        assert_eq!(s.load_challenge().unwrap().unwrap().challenge, Some(week));
+        assert!(s.has_save() && !s.has_challenge_save());
+
+        s.save(&game).unwrap();
+        game.gold = 80;
+        game.state = State::Escaped;
+        let (scores, rank) = s.finish(&game).unwrap();
+        assert_eq!((scores.len(), rank), (1, Some(0)));
+        assert!(s.has_save(), "the ordinary run goes on");
+        assert!(!s.has_challenge_save());
+        assert_eq!(s.profile().purse, 0);
+        assert!(s.scores().is_empty());
+
+        game.state = State::Dead;
+        assert_eq!(s.finish(&game).unwrap().1, Some(1));
+        game.challenge = Some(week.previous());
+        assert_eq!(s.finish(&game).unwrap().1, Some(0), "each week has its own table");
+        let records = s.challenges();
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].week, records[0].attempts), (week, 2));
     }
 
     #[test]

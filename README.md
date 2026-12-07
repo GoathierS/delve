@@ -36,6 +36,8 @@ lost if you die down there.
   found goes to your purse. Die, and it is lost.
 - **An armory between runs.** Gold brought back buys equipment that every new hero
   starts with: weapons, shields, tonics, potion belts.
+- **A weekly challenge.** Every Monday, a new dungeon, the same for everyone: no gear,
+  as many tries as you like, one best score.
 - **Roguelike saves.** Quitting saves the run; loading it deletes the save. Death
   is final.
 

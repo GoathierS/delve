@@ -35,6 +35,8 @@ pub struct Ending<'a> {
     pub rank: Option<usize>,
     /// The purse once this run's gold went in.
     pub purse: i32,
+    /// A word on what went wrong, for new players.
+    pub advice: Option<&'static str>,
 }
 
 pub fn draw(
@@ -344,7 +346,25 @@ fn draw_hud(game: &Game, sheet: &Texture2D) {
             draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.0, 0.0, 0.0, 0.55));
         }
     }
-    ui::text(&format!("turn {} · seed {}", game.turn, game.seed), x + 16.0, y + 318.0, 14.0, DIM);
+    let (what, color) = match game.challenge {
+        Some(week) => (format!("turn {} · challenge · {week}", game.turn), GOLDEN),
+        None => (format!("turn {} · seed {}", game.turn, game.seed), DIM),
+    };
+    ui::text(&what, x + 16.0, y + 318.0, 14.0, color);
+}
+
+/// A tip for new players, beside the hero's panel.
+pub fn draw_tip([title, body]: [&str; 2]) {
+    set_camera(&ui::ui_camera());
+    let w = ui::measure(title, 20.0, Face::Bold).max(ui::measure(body, 18.0, Face::Regular)) + 36.0;
+    let x = ((ui::size().x - w) / 2.0).max(352.0);
+    // Below the line that asks for an ability's direction.
+    let r = Rect::new(x, 82.0, w, 72.0);
+    ui::panel(r);
+    draw_rectangle(r.x, r.y, 5.0, r.h, GOLDEN);
+    ui::text_in(title, r.x + 20.0, r.y + 30.0, 20.0, Face::Bold, GOLDEN);
+    ui::text(body, r.x + 20.0, r.y + 56.0, 18.0, TEXT);
+    set_default_camera();
 }
 
 fn draw_log(game: &Game) {
@@ -446,7 +466,8 @@ fn draw_ending(game: &Game, ending: &Ending) {
     let size = ui::size();
     draw_rectangle(0.0, 0.0, size.x, size.y, Color::new(0.0, 0.0, 0.0, 0.6));
     let shown = ending.scores.len().min(5);
-    let (w, h) = (640.0, 312.0 + shown as f32 * 30.0);
+    let extra = if ending.advice.is_some() { 36.0 } else { 0.0 };
+    let (w, h) = (640.0, 312.0 + extra + shown as f32 * 30.0);
     let (x, y) = ((size.x - w) / 2.0, (size.y - h) / 2.0);
     let cx = size.x / 2.0;
     ui::panel(Rect::new(x, y, w, h));
@@ -466,13 +487,18 @@ fn draw_ending(game: &Game, ending: &Ending) {
     ui::centered(&cause, cx, y + 116.0, 24.0, Face::Regular, TEXT);
     let summary = format!("Level {} · {} kills", game.level, game.kills);
     ui::centered(&summary, cx, y + 148.0, 20.0, Face::Regular, DIM);
-    let (gold, color) = if game.gold_is_safe() {
+    let (gold, color) = if let Some(week) = game.challenge {
+        let gold = if game.gold_is_safe() { "gold brought out" } else { "gold lost in the dark" };
+        (format!("{week} · {} {gold}", game.gold), if game.gold_is_safe() { GOLDEN } else { BAD })
+    } else if game.gold_is_safe() {
         (format!("+{} gold to your purse · {} in all", game.gold, ending.purse), GOLDEN)
     } else {
         (format!("{} gold lost in the dark · {} left in your purse", game.gold, ending.purse), BAD)
     };
     ui::centered(&gold, cx, y + 180.0, 21.0, Face::Bold, color);
     let rank = match ending.rank {
+        Some(0) if game.challenge.is_some() => " · your best this week!".to_string(),
+        Some(r) if game.challenge.is_some() => format!(" · #{} of your week", r + 1),
         Some(0) => " · best run yet!".to_string(),
         Some(r) => format!(" · #{} of your best runs", r + 1),
         None => String::new(),
@@ -481,9 +507,13 @@ fn draw_ending(game: &Game, ending: &Ending) {
 
     for (i, s) in ending.scores.iter().take(shown).enumerate() {
         let color = if ending.rank == Some(i) { GOLDEN } else { DIM };
-        score_line(s, i, x + 70.0, y + 262.0 + i as f32 * 30.0, color);
+        score_line(s, i, x + 70.0, y + 262.0 + extra + i as f32 * 30.0, color);
     }
-    ui::centered("Enter  back to the menu          R  new run", cx, y + h - 22.0, 19.0, Face::Bold, TEXT);
+    if let Some(advice) = ending.advice {
+        ui::centered(advice, cx, y + 256.0, 18.0, Face::Regular, GOOD);
+    }
+    let again = if game.challenge.is_some() { "try again" } else { "new run" };
+    ui::centered(&format!("Enter  back to the menu          R  {again}"), cx, y + h - 22.0, 19.0, Face::Bold, TEXT);
 }
 
 /// One row of the high scores.
