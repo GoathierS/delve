@@ -7,7 +7,9 @@
 **A small roguelike about light, gold, and knowing when to leave.**
 
 [![CI](https://github.com/GoathierS/delve/actions/workflows/ci.yml/badge.svg)](https://github.com/GoathierS/delve/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/GoathierS/delve)](https://github.com/GoathierS/delve/releases/latest)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Play on itch.io](https://img.shields.io/badge/play%20on-itch.io-FA5C5C?logo=itchdotio&logoColor=white)](https://syze34.itch.io/delve)
 
 <img src="docs/menu.png" width="720" alt="The title screen">
 
